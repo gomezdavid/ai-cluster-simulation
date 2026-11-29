@@ -1,92 +1,112 @@
-# tp-scaffold
+# AI Cluster Simulation (EntrenadOS)
 
-Esta es una plantilla de proyecto diseñada para generar un TP de Sistemas
-Operativos de la UTN FRBA.
+Simulación de un sistema operativo distribuido, escrita en C, que administra un cluster dedicado al entrenamiento de modelos de inteligencia artificial.
 
-## Dependencias
+Es un trabajo práctico grupal de la materia Sistemas Operativos (UTN FRBA, segundo cuatrimestre de 2026). Yo trabajé en el módulo Planificador junto a un compañero.
 
-Para poder compilar y ejecutar el proyecto, es necesario tener instalada la
-biblioteca [so-commons-library] de la cátedra:
+## El problema
+
+Los usuarios envían trabajos de entrenamiento, llamados **Jobs**, que esperan en cola hasta que el cluster tiene recursos para ejecutarlos. Un Job es un programa que repite un ciclo: trae un lote de datos, lo procesa hacia adelante, calcula las correcciones hacia atrás y actualiza el modelo.
+
+Esto plantea tres desafíos:
+
+- Hay más Jobs que unidades de ejecución, así que hay que **planificarlos**.
+- Los Jobs pueden usar más memoria que la disponible, así que hace falta **memoria virtual**.
+- Un entrenamiento puede durar días, así que su avance tiene que poder **guardarse y recuperarse**.
+
+## Arquitectura
+
+El sistema se compone de cuatro módulos independientes, que corren como procesos separados (incluso en distintas máquinas) y se comunican por sockets TCP.
+
+```mermaid
+graph LR
+    Core -->|dispatch / interrupt| Planificador
+    Core --> Placa
+    Planificador --> Placa
+    Planificador --> Storage
+```
+
+| Módulo | Qué hace | Equivale en un sistema operativo a |
+|---|---|---|
+| **Planificador** | Administra los Jobs y decide cuál ejecuta | Kernel |
+| **Core** | Ejecuta las instrucciones de los Jobs | CPU y MMU |
+| **Placa** | Administra la memoria | Memoria principal y swap |
+| **Storage** | Guarda los checkpoints | File system |
+
+La carpeta `utils` contiene el código compartido de conexión y serialización.
+
+## Cómo funciona
+
+### Recorrido de un Job
+
+1. El Planificador crea el Job y lo deja en **NEW**. La Placa carga sus instrucciones.
+2. Cuando el grado de multiprogramación lo permite, pasa a **READY**.
+3. Cuando hay un Core libre, el algoritmo de planificación lo elige y pasa a **EXEC**.
+4. El Core pide cada instrucción a la Placa, la ejecuta y revisa si llegó una interrupción.
+5. El Job deja el Core si pide una operación que lo bloquea, si le falta una página en memoria, si se le termina el quantum o si finaliza.
+6. Si se bloqueó, vuelve a **READY** cuando termina la operación.
+7. Al terminar pasa a **EXIT**, se libera su memoria y se informan sus estadísticas.
+
+### Planificador
+
+Maneja un modelo de cinco estados. El planificador de largo plazo controla el ingreso de Jobs y el de corto plazo asigna los Cores con uno de tres algoritmos, elegido por configuración:
+
+- **FIFO:** ejecuta en orden de llegada, sin desalojo.
+- **Round Robin:** cada Job ejecuta durante un quantum y vuelve a la cola si no terminó.
+- **HRRN:** elige el Job con mayor tasa de respuesta, calculada con el tiempo de espera y la duración estimada de la próxima ráfaga.
+
+También atiende las syscalls y ofrece tres servicios de entrada/salida, cada uno con su propia cola:
+
+- **Loader:** carga datos desde un archivo a la memoria del Job.
+- **Labeler:** carga en memoria caracteres ingresados por teclado.
+- **Logger:** escribe contenido de la memoria en un archivo de reportes.
+
+Si un Core se desconecta, el Job que estaba ejecutando vuelve a READY.
+
+### Core
+
+Ejecuta el ciclo de instrucción: **fetch, decode, execute y check interrupt**. Soporta instrucciones aritméticas, saltos, operaciones de entrenamiento (`FORWARD`, `BACKWARD` y `UPDATE`, representadas con aritmética de enteros) y syscalls. Su MMU traduce las direcciones lógicas del Job a direcciones físicas.
+
+### Placa
+
+Administra la memoria con **paginación bajo demanda**: una página se carga en un marco recién cuando se usa. Si no hay marcos libres, elige una víctima con **LRU** o **Clock Modificado** y, si fue modificada, la guarda en el **Offload**, que funciona como área de swap. Las páginas en uso se bloquean (*page locking*) para que no puedan ser reemplazadas.
+
+### Storage
+
+Implementa un file system de tipo **FAT** sobre un archivo, con superbloque, tabla de asignación, directorio y bloques de datos. Permite guardar, cargar y eliminar **checkpoints**, que son copias con nombre de la memoria de un Job. Usa **journaling** de tipo redo para recuperarse de caídas.
+
+## Conceptos aplicados
+
+Planificación de procesos, hilos, sincronización con mutex y semáforos, productor-consumidor, interrupciones, syscalls, memoria virtual, algoritmos de reemplazo, file systems y comunicación por red.
+
+## Cómo ejecutarlo
+
+Requiere Linux, `gcc`, `make`, la biblioteca `readline` y [so-commons-library](https://github.com/sisoputnfrba/so-commons-library) instalada.
+
+Compilar desde la raíz del repositorio:
 
 ```bash
-git clone https://github.com/sisoputnfrba/so-commons-library
-cd so-commons-library
-make debug
-make install
+for module in storage placa planificador core; do make -C "$module"; done
 ```
 
-## Compilación y ejecución
+Antes de ejecutar, revisar las IPs, los puertos y las rutas de los archivos `.config`.
 
-Cada módulo del proyecto se compila de forma independiente a través de un
-archivo `makefile`. Para compilar un módulo, es necesario ejecutar el comando
-`make` desde la carpeta correspondiente.
-
-El ejecutable resultante de la compilación se guardará en la carpeta `bin` del
-módulo. Ejemplo:
-
-```sh
-cd core
-make
-./bin/core
-```
-
-## Importar desde Visual Studio Code
-
-Para importar el workspace, debemos abrir el archivo `tp.code-workspace` desde
-la interfaz o ejecutando el siguiente comando desde la carpeta raíz del
-repositorio:
+Iniciar cada módulo en una terminal distinta, en este orden y partiendo de la raíz:
 
 ```bash
-code tp.code-workspace
+cd storage && ./bin/storage storage.config
 ```
-
-## Checkpoint
-
-Para cada checkpoint de control obligatorio, se debe crear un tag en el
-repositorio con el siguiente formato:
-
-```
-checkpoint-{número}
-```
-
-Donde `{número}` es el número del checkpoint, ejemplo: `checkpoint-1`.
-
-Para crear un tag y subirlo al repositorio, podemos utilizar los siguientes
-comandos:
 
 ```bash
-git tag -a checkpoint-{número} -m "Checkpoint {número}"
-git push origin checkpoint-{número}
+cd placa && ./bin/placa placa_prueba_planificacion.config
 ```
-
-> [!WARNING]
-> Asegúrense de que el código compila y cumple con los requisitos del checkpoint
-> antes de subir el tag.
-
-## Entrega
-
-Para desplegar el proyecto en una máquina Ubuntu Server, podemos utilizar el
-script [so-deploy] de la cátedra:
 
 ```bash
-git clone https://github.com/sisoputnfrba/so-deploy.git
-cd so-deploy
-./deploy.sh -r=release -p=utils -p=planificador -p=core -p=placa -p=storage "tp-{año}-{cuatri}-{grupo}"
+cd planificador && ./bin/planificador planificador_prueba_planificacion1.config job_inicial.txt
 ```
 
-El mismo se encargará de instalar las Commons, clonar el repositorio del grupo
-y compilar el proyecto en la máquina remota.
+```bash
+cd core && ./bin/core core.config 1
+```
 
-> [!NOTE]
-> Ante cualquier duda, pueden consultar la documentación en el repositorio de
-> [so-deploy], o utilizar el comando `./deploy.sh --help`.
-
-## Guías útiles
-
-- [Cómo interpretar errores de compilación](https://docs.utnso.com.ar/primeros-pasos/primer-proyecto-c#errores-de-compilacion)
-- [Cómo utilizar el debugger](https://docs.utnso.com.ar/guias/herramientas/debugger)
-- [Cómo configuramos Visual Studio Code](https://docs.utnso.com.ar/guias/herramientas/code)
-- **[Guía de despliegue de TP](https://docs.utnso.com.ar/guías/herramientas/deploy)**
-
-[so-commons-library]: https://github.com/sisoputnfrba/so-commons-library
-[so-deploy]: https://github.com/sisoputnfrba/so-deploy
+Los Jobs de ejemplo están en la carpeta `scripts`.
